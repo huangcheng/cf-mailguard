@@ -3,8 +3,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAuthSignals } from "../src/auth.ts";
 import { validateMailguardConfig } from "../src/config.ts";
-import { decide } from "../src/decide.ts";
+import { decide, selectDestination } from "../src/decide.ts";
 import { parseThreshold } from "../src/env.ts";
+import { extractLinks } from "../src/links.ts";
 import type { MailguardEnv } from "../src/env.ts";
 import { detectFromMismatch, extractEmailAddress } from "../src/from.ts";
 import {
@@ -857,6 +858,148 @@ try {
     );
   } finally {
     globalThis.fetch = realFetchAuth;
+  }
+
+  // Link extraction (plain + anchors + display mismatch)
+  assert(
+    extractLinks("see https://bank.example/login. thanks").join() ===
+      "https://bank.example/login",
+    "extractLinks strips trailing sentence punctuation",
+  );
+  const mismatchLinks = extractLinks(
+    "",
+    '<p><a href="https://evil.test/x?a=1&amp;b=2">www.bank.example</a> and <a href="https://bank.example/">bank.example</a> and <a href="https://shop.bank.example/">Shop</a></p>',
+  );
+  assert(
+    mismatchLinks[0] === "https://evil.test/x?a=1&b=2 [shown as www.bank.example]",
+    "extractLinks flags anchor whose display domain differs from target",
+  );
+  assert(
+    mismatchLinks[1] === "https://bank.example/" &&
+      mismatchLinks[2] === "https://shop.bank.example/",
+    "extractLinks does not flag matching display domains or plain labels",
+  );
+  assert(
+    extractLinks("javascript:alert(1) mailto:a@b.test ftp://x.test/y").length === 0,
+    "extractLinks ignores non-http schemes",
+  );
+  assert(
+    extractLinks("https://a.test/ https://a.test/").length === 1,
+    "extractLinks dedupes repeated URLs",
+  );
+  const manyUrls = Array.from({ length: 30 }, (_, i) => `https://h${i}.test/`).join(" ");
+  assert(extractLinks(manyUrls).length === 20, "extractLinks caps at 20 links");
+
+  // Prompt carries links inside the untrusted block only when present
+  const withLinks = buildUserPrompt({
+    ...scoreInput,
+    links: ["https://evil.test/ [shown as bank.example]"],
+  });
+  assert(
+    withLinks.includes("Links:\n- https://evil.test/ [shown as bank.example]") === true,
+    "buildUserPrompt includes Links section",
+  );
+  assert(
+    withLinks.indexOf("Links:") < withLinks.indexOf("<<<UNTRUSTED_EMAIL_END>>>"),
+    "Links section sits inside the untrusted block",
+  );
+  assert(
+    buildUserPrompt({ ...scoreInput, links: [] }).includes("Links:") === false,
+    "buildUserPrompt omits Links section when empty",
+  );
+  assert(
+    SCORE_SYSTEM_PROMPT.includes("[shown as"),
+    "system prompt explains the display mismatch tag",
+  );
+
+  // Parsed HTML email surfaces anchor mismatches end-to-end
+  const phishRaw = [
+    "From: Bank <alerts@bank.example>",
+    "To: me@example.com",
+    "Subject: verify",
+    "MIME-Version: 1.0",
+    "Content-Type: text/html; charset=utf-8",
+    "",
+    '<p>Please <a href="https://evil.test/login">www.bank.example</a> now</p>',
+  ].join("\n");
+  const phishParsed = await parseEmail(
+    new TextEncoder().encode(phishRaw).buffer as ArrayBuffer,
+  );
+  assert(
+    phishParsed.links.some((l) => l.startsWith("https://evil.test/login [shown as")),
+    "parseEmail returns display-mismatch links from HTML part",
+  );
+
+  // Spam diversion destination
+  const spamEnv = makeMailEnv({ SPAM_FORWARD_TO: "junk@example.com", SPAM_THRESHOLD: "5.0" });
+  assert(
+    selectDestination({ path: "score", score: 8.5 }, spamEnv) === "junk@example.com",
+    "selectDestination: score at/above threshold goes to SPAM_FORWARD_TO",
+  );
+  assert(
+    selectDestination({ path: "score", score: 5.0 }, spamEnv) === "junk@example.com",
+    "selectDestination: score equal to threshold goes to SPAM_FORWARD_TO",
+  );
+  assert(
+    selectDestination({ path: "score", score: 4.9 }, spamEnv) === "me@example.com",
+    "selectDestination: score below threshold stays in FORWARD_TO",
+  );
+  assert(
+    selectDestination({ path: "allow", score: -1 }, spamEnv) === "me@example.com",
+    "selectDestination: allowlisted mail never diverted",
+  );
+  assert(
+    selectDestination({ path: "error" }, spamEnv) === "me@example.com",
+    "selectDestination: fail-open error path never diverted",
+  );
+  assert(
+    selectDestination({ path: "score", score: 9 }, makeMailEnv()) === "me@example.com",
+    "selectDestination: unset SPAM_FORWARD_TO keeps FORWARD_TO",
+  );
+  assert(
+    selectDestination({ path: "score", score: 9 }, makeMailEnv({ SPAM_FORWARD_TO: "  " })) ===
+      "me@example.com",
+    "selectDestination: blank SPAM_FORWARD_TO keeps FORWARD_TO",
+  );
+
+  // Handler diverts a high-score message to SPAM_FORWARD_TO
+  const realFetchSpam = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      jsonResponse({
+        choices: [{ message: { content: '{"score": 9.1, "category": "spam"}' } }],
+      })) as typeof fetch;
+    const spamBytes = readFixtureArrayBuffer("ham.eml");
+    const spamMsg = {
+      from: "stranger@unknown.org",
+      to: "me@example.com",
+      headers: new Headers({ subject: "spam" }),
+      raw: new Blob([spamBytes]).stream(),
+      rawSize: spamBytes.byteLength,
+      forwarded: undefined as { to: string; headers?: Headers } | undefined,
+      setReject() {},
+      async forward(to: string, headers?: Headers) {
+        this.forwarded = { to, headers };
+      },
+      async reply() {
+        return {} as EmailSendResult;
+      },
+    };
+    await worker.email(
+      spamMsg as unknown as ForwardableEmailMessage,
+      makeMailEnv({ SPAM_FORWARD_TO: "junk@example.com" }),
+      {} as ExecutionContext,
+    );
+    assert(
+      spamMsg.forwarded?.to === "junk@example.com",
+      "handler: high-score mail forwarded to SPAM_FORWARD_TO",
+    );
+    assert(
+      spamMsg.forwarded?.headers?.get("X-Spam-Status")?.startsWith("Yes") === true,
+      "handler: diverted spam keeps X-Spam-Status Yes",
+    );
+  } finally {
+    globalThis.fetch = realFetchSpam;
   }
 } catch (e) {
   assert(false, `unexpected error: ${String(e)}`);

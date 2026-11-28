@@ -11,6 +11,8 @@ export interface ScoreInput {
   auth?: AuthSignals;
   /** Envelope-From address differs from Header-From address. */
   fromMismatch?: boolean;
+  /** URLs from the full message, including anchor targets and display mismatches. */
+  links?: string[];
 }
 
 export interface ScoreResult {

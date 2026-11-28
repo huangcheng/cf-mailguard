@@ -1,6 +1,6 @@
 import { authSignalsFromHeaders } from "./auth.ts";
 import { logConfigOnce } from "./config.ts";
-import { decide } from "./decide.ts";
+import { decide, selectDestination } from "./decide.ts";
 import { parseThreshold, type MailguardEnv } from "./env.ts";
 import { detectFromMismatch } from "./from.ts";
 import { buildErrorHeaders } from "./headers.ts";
@@ -19,12 +19,14 @@ export default {
       let text = "";
       let headerFrom: string | undefined;
       let parseError: string | undefined;
+      let links: string[] = [];
       try {
         const raw = await new Response(message.raw).arrayBuffer();
         const parsed = await parseEmail(raw);
         subject = parsed.subject || subject;
         text = parsed.text;
         headerFrom = parsed.headerFrom || undefined;
+        links = parsed.links;
       } catch (e) {
         console.error("parse failed", e);
         parseError = e instanceof Error ? e.message : String(e);
@@ -47,6 +49,7 @@ export default {
         parseError,
         fromMismatch,
         auth,
+        links,
         env,
         // Deferred so an unsupported LLM_PROVIDER fails open through decide()'s
         // error path (X-Mailguard-Error) instead of crashing the handler.
@@ -57,7 +60,7 @@ export default {
         message.setReject(decision.reason);
         return;
       }
-      await message.forward(env.FORWARD_TO, decision.headers);
+      await message.forward(selectDestination(decision, env), decision.headers);
     } catch (e) {
       // Last-resort fail-open: never let an unexpected throw drop the message.
       console.error("email handler failed", e);

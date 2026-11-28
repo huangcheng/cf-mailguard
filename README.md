@@ -13,7 +13,9 @@ Self-host on your Cloudflare account — no hosted SaaS, no shared keys.
 
 Envelope `message.from` (not the display From header alone) drives list matching.
 
-Scored mail is always forwarded. `SPAM_THRESHOLD` only drives `X-Spam-Status` Yes/No for downstream filters — it does not reject. Use `BLOCK_LIST` to drop senders at SMTP time.
+Scored mail is forwarded, never rejected. `SPAM_THRESHOLD` drives `X-Spam-Status` Yes/No, and when `SPAM_FORWARD_TO` is set, mail at or above the threshold goes there instead of `FORWARD_TO`. Use `BLOCK_LIST` to drop senders at SMTP time.
+
+The model also sees the URLs in the message. An HTML link whose visible text names one site but points to another is tagged `[shown as ...]` in the prompt, which is a strong phishing signal.
 
 Structured Workers logs include `path`, `from`, `to`, optional auth verdicts, `score`/`category`, and `error` so you can filter on `path=error` in Observability.
 
@@ -22,6 +24,7 @@ Structured Workers logs include `path`, `from`, `to`, optional auth verdicts, `s
 | Name | Kind | Description |
 |------|------|-------------|
 | `FORWARD_TO` | var | Verified Email Routing destination address |
+| `SPAM_FORWARD_TO` | var (optional) | Verified destination for scored mail at or above `SPAM_THRESHOLD`; unset keeps everything in `FORWARD_TO` |
 | `ALLOW_LIST` | var | Comma-separated emails and/or `@domain` entries |
 | `BLOCK_LIST` | var | Comma-separated emails and/or `@domain` entries |
 | `SPAM_THRESHOLD` | var | Default `5.0`; used in `X-Spam-Status` Yes/No |

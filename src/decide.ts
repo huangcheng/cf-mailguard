@@ -22,6 +22,24 @@ function logEvent(fields: Record<string, unknown>): void {
   console.log(JSON.stringify(fields));
 }
 
+/**
+ * Where a forwarded message should go. Only scored mail at or above the spam
+ * threshold is diverted to SPAM_FORWARD_TO; allow, error, and below-threshold
+ * mail always reach FORWARD_TO.
+ */
+export function selectDestination(
+  decision: { path: "allow" | "score" | "error"; score?: number },
+  env: MailguardEnv,
+): string {
+  const spamTo = (env.SPAM_FORWARD_TO ?? "").trim();
+  if (!spamTo || decision.path !== "score" || decision.score === undefined) {
+    return env.FORWARD_TO;
+  }
+  return decision.score >= parseThreshold(env.SPAM_THRESHOLD)
+    ? spamTo
+    : env.FORWARD_TO;
+}
+
 export async function decide(opts: {
   from: string;
   headerFrom?: string;
@@ -31,6 +49,7 @@ export async function decide(opts: {
   parseError?: string;
   fromMismatch?: boolean;
   auth?: AuthSignals;
+  links?: string[];
   env: MailguardEnv;
   scoreEmail: Scorer;
 }): Promise<Decision> {
@@ -78,6 +97,7 @@ export async function decide(opts: {
       text: opts.text,
       auth: opts.auth,
       fromMismatch: opts.fromMismatch,
+      links: opts.links,
     });
     logEvent({
       ...baseLog,

@@ -1,5 +1,6 @@
 export interface MailguardEnv {
   FORWARD_TO: string;
+  SPAM_FORWARD_TO?: string;
   ALLOW_LIST: string;
   BLOCK_LIST: string;
   SPAM_THRESHOLD: string;
